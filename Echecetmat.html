@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Échecs – local PvP</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#1c1c1c;color:white;display:flex;justify-content:center;gap:20px;padding:20px;flex-wrap:wrap}
+.board{display:grid;grid-template-columns:repeat(8,70px);border:4px solid #222;user-select:none;align-self:start}
+.square{width:70px;height:70px;display:flex;align-items:center;justify-content:center;font-size:42px;position:relative;cursor:pointer}
+.light{background:#f0d9b5}.dark{background:#b58863}
+.highlight::after{content:"";width:18px;height:18px;background:rgba(0,0,0,0.4);border-radius:50%;position:absolute;pointer-events:none}
+.capture::after{content:"";width:60px;height:60px;border:4px solid red;border-radius:50%;position:absolute;pointer-events:none}
+.lastmove{background:rgba(255,255,0,0.3)}
+.selected-sq{outline:3px solid rgba(0,180,255,0.8);outline-offset:-3px}
+.piece.white{color:white;text-shadow:0 0 3px black}
+.piece.black{color:#111}
+.piece{cursor:grab;display:flex;align-items:center;justify-content:center;width:100%;height:100%}
+.piece.dragging-src{opacity:0.25}
+.panel{width:240px;display:flex;flex-direction:column;gap:10px}
+.timer{padding:10px;border-radius:6px;text-align:center;background:#333;font-size:15px}
+.active{background:#4caf50}
+.low{background:#c0392b;animation:flash .5s infinite}
+@keyframes flash{50%{opacity:.3}}
+.history{height:180px;overflow:auto;background:#222;padding:8px;border-radius:5px;font-size:13px;line-height:1.6}
+button{width:100%;padding:9px;border:none;border-radius:5px;background:#444;color:white;cursor:pointer;font-size:14px}
+button:hover{background:#666}
+#status{text-align:center;font-size:15px;font-weight:bold;min-height:22px;color:#f1c40f}
+#drag-ghost{position:fixed;pointer-events:none;font-size:54px;z-index:9999;transform:translate(-50%,-50%);display:none;filter:drop-shadow(0 4px 8px rgba(0,0,0,0.7))}
+</style>
+</head>
+<body>
+<div id="board" class="board"></div>
+<div class="panel">
+  <div id="whiteTimer" class="timer">⚪ Blancs &nbsp;<span id="whiteTime">5:00</span></div>
+  <div id="blackTimer" class="timer">⚫ Noirs &nbsp;<span id="blackTime">5:00</span></div>
+  <div id="status"></div>
+  <button onclick="resetGame()">🔁 Nouvelle partie</button>
+  <h3 style="margin:4px 0 0;font-size:14px;color:#aaa">Historique</h3>
+  <div id="history" class="history"></div>
+</div>
+<div id="drag-ghost"></div>
+
+<script>
+const GLYPHS={r:"♜",n:"♞",b:"♝",q:"♛",k:"♚",p:"♟",R:"♖",N:"♘",B:"♗",Q:"♕",K:"♔",P:"♙"};
+const isW=p=>p===p.toUpperCase();
+
+let board,currentPlayer,selected=null,highlights=[],moveHistory=[],lastMove=null;
+let timers={white:300,black:300},interval,gameOver=false, gameStarted=false;
+let dragSrc=null,touchDragSrc=null;
+const ghost=document.getElementById("drag-ghost");
+
+function init(){
+  board=[
+    ["r","n","b","q","k","b","n","r"],
+    ["p","p","p","p","p","p","p","p"],
+    ["","","","","","","",""],
+    ["","","","","","","",""],
+    ["","","","","","","",""],
+    ["","","","","","","",""],
+    ["P","P","P","P","P","P","P","P"],
+    ["R","N","B","Q","K","B","N","R"]
+  ];
+  currentPlayer="white";
+  gameStarted = false;
+}
+
+function pathClear(b,fx,fy,tx,ty){
+  let dx=Math.sign(tx-fx),dy=Math.sign(ty-fy),x=fx+dx,y=fy+dy;
+  while(x!==tx||y!==ty){if(b[y][x])return false;x+=dx;y+=dy;}
+  return true;
+}
+
+function validMove(b,p,fx,fy,tx,ty){
+  if(tx<0||tx>7||ty<0||ty>7)return false;
+  let t=b[ty][tx];
+  if(t && isW(t)===isW(p))return false;
+  let dx=tx-fx,dy=ty-fy;
+  switch(p.toLowerCase()){
+    case 'p':{
+      let d=isW(p)?-1:1;
+      if(dx===0&&!t&&(dy===d||(dy===2*d&&(fy===6||fy===1)&&!b[fy+d][fx])))return true;
+      if(Math.abs(dx)===1&&dy===d&&t)return true;
+      return false;}
+    case 'r':return(dx===0||dy===0)&&pathClear(b,fx,fy,tx,ty);
+    case 'b':return Math.abs(dx)===Math.abs(dy)&&pathClear(b,fx,fy,tx,ty);
+    case 'q':return(dx===0||dy===0||Math.abs(dx)===Math.abs(dy))&&pathClear(b,fx,fy,tx,ty);
+    case 'n':return(Math.abs(dx)===2&&Math.abs(dy)===1)||(Math.abs(dx)===1&&Math.abs(dy)===2);
+    case 'k':return Math.abs(dx)<=1&&Math.abs(dy)<=1;
+  }
+  return false;
+}
+
+function getMoves(b,x,y){
+  let p=b[y][x],moves=[];
+  if(!p)return moves;
+  for(let ty=0;ty<8;ty++)for(let tx=0;tx<8;tx++)
+    if(validMove(b,p,x,y,tx,ty))moves.push({fx:x,fy:y,tx,ty});
+  return moves;
+}
+
+function kingAlive(b,color){
+  let k=color==='white'?'K':'k';
+  for(let y=0;y<8;y++)for(let x=0;x<8;x++)if(b[y][x]===k)return true;
+  return false;
+}
+
+function execMove(fx,fy,tx,ty){
+  if(!gameStarted) gameStarted = true;
+  
+  let p=board[fy][fx];
+  if(p.toLowerCase()==='p'&&(ty===0||ty===7))p=isW(p)?'Q':'q';
+  board[ty][tx]=p;board[fy][fx]='';
+  lastMove={fx,fy,tx,ty};
+  let n=GLYPHS[p]+" "+String.fromCharCode(97+fx)+(8-fy)+"→"+String.fromCharCode(97+tx)+(8-ty);
+  moveHistory.push(n);
+  updateHistory();
+  
+  currentPlayer=currentPlayer==='white'?'black':'white';
+  
+  if(!kingAlive(board, currentPlayer)){
+      gameOver = true;
+      setStatus(currentPlayer === 'white' ? "Les Noirs gagnent ! 🏆" : "Les Blancs gagnent ! 🏆");
+  }
+  
+  startTimer();
+}
+
+function handleClick(x,y){
+  if(gameOver) return;
+  let p=board[y][x];
+  if(selected){
+    let valid=highlights.find(h=>h.x===x&&h.y===y);
+    if(valid){
+        execMove(selected.x,selected.y,x,y);
+        selected=null;highlights=[];
+        render();
+        return;
+    }
+    if(p&&isW(p)===(currentPlayer==='white')){selected={x,y};highlights=getMoves(board,x,y).map(m=>({x:m.tx,y:m.ty}));}
+    else {selected=null;highlights=[];}
+  } else {
+    if(p&&isW(p)===(currentPlayer==='white')){selected={x,y};highlights=getMoves(board,x,y).map(m=>({x:m.tx,y:m.ty}));}
+  }
+  render();
+}
+
+// ── Drag & Drop ──
+function startDrag(e,x,y){
+  if(gameOver) return;
+  let p=board[y][x];
+  if(!p||isW(p)!==(currentPlayer==='white'))return;
+  e.preventDefault();
+  dragSrc={x,y};selected={x,y};
+  highlights=getMoves(board,x,y).map(m=>({x:m.tx,y:m.ty}));
+  ghost.textContent=GLYPHS[p];ghost.style.color=isW(p)?"white":"#111";
+  ghost.style.display="block";moveGhost(e.clientX,e.clientY);render();
+}
+function moveGhost(cx,cy){ghost.style.left=cx+"px";ghost.style.top=cy+"px";}
+function endDrag(e){
+  if(!dragSrc)return;
+  ghost.style.display="none";
+  let el=document.elementFromPoint(e.clientX,e.clientY);
+  while(el&&el.dataset.x===undefined)el=el.parentElement;
+  if(el&&el.dataset.x!==undefined){
+    let tx=+el.dataset.x,ty=+el.dataset.y;
+    let valid=highlights.find(h=>h.x===tx&&h.y===ty);
+    if(valid&&!(tx===dragSrc.x&&ty===dragSrc.y)){
+      execMove(dragSrc.x,dragSrc.y,tx,ty);
+      dragSrc=null;selected=null;highlights=[];
+      render();return;
+    }
+  }
+  dragSrc=null;render();
+}
+
+document.addEventListener("mousemove",e=>{if(dragSrc)moveGhost(e.clientX,e.clientY);});
+document.addEventListener("mouseup",e=>{if(dragSrc)endDrag(e);});
+
+// ── Render ──
+function render(){
+  let b=document.getElementById("board");b.innerHTML="";
+  for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+    let d=document.createElement("div");
+    d.className="square "+((x+y)%2?"dark":"light");
+    d.dataset.x=x;d.dataset.y=y;
+    if(lastMove&&((lastMove.fx===x&&lastMove.fy===y)||(lastMove.tx===x&&lastMove.ty===y)))d.classList.add("lastmove");
+    if(selected&&selected.x===x&&selected.y===y)d.classList.add("selected-sq");
+    let hl=highlights.find(h=>h.x===x&&h.y===y);
+    if(hl){board[y][x]?d.classList.add("capture"):d.classList.add("highlight");}
+    let p=board[y][x];
+    if(p){
+      let el=document.createElement("span");
+      el.className="piece "+(isW(p)?"white":"black");
+      if(dragSrc&&dragSrc.x===x&&dragSrc.y===y)el.classList.add("dragging-src");
+      el.textContent=GLYPHS[p];
+      el.addEventListener("mousedown",e=>startDrag(e,x,y));
+      d.appendChild(el);
+    }
+    d.addEventListener("click",()=>handleClick(x,y));
+    b.appendChild(d);
+  }
+  updateTimers();
+}
+
+function updateHistory(){
+  let h=document.getElementById("history");h.innerHTML="";
+  moveHistory.forEach((m,i)=>{
+    let d=document.createElement("div");
+    d.style.color=i%2===0?"#f0d9b5":"#aaa";
+    d.textContent=(Math.floor(i/2)+1)+(i%2===0?". ":" … ")+m;
+    h.appendChild(d);
+  });
+  h.scrollTop=h.scrollHeight;
+}
+
+function fmt(s){let m=Math.floor(s/60),sec=s%60;return m+":"+(sec<10?"0":"")+sec;}
+
+function startTimer(){
+  clearInterval(interval);
+  if(!gameStarted || gameOver) return;
+  
+  interval=setInterval(()=>{
+    timers[currentPlayer]--;
+    updateTimers();
+    if(timers[currentPlayer]<10)document.getElementById(currentPlayer+"Timer").classList.add("low");
+    if(timers[currentPlayer]<=0){
+        clearInterval(interval);
+        gameOver=true;
+        setStatus(currentPlayer==='white'?"Temps écoulé ! ⚫ Noirs gagnent.":"Temps écoulé ! ⚪ Blancs gagnent.");
+    }
+  },1000);
+}
+
+function updateTimers(){
+  document.getElementById("whiteTime").textContent=fmt(timers.white);
+  document.getElementById("blackTime").textContent=fmt(timers.black);
+  document.getElementById("whiteTimer").classList.toggle("active", gameStarted && currentPlayer==='white' && !gameOver);
+  document.getElementById("blackTimer").classList.toggle("active", gameStarted && currentPlayer==='black' && !gameOver);
+}
+
+function setStatus(msg){document.getElementById("status").textContent=msg;}
+
+function resetGame(){
+  clearInterval(interval);
+  init();moveHistory=[];lastMove=null;selected=null;highlights=[];
+  dragSrc=null;
+  gameOver=false;
+  timers={white:300,black:300};
+  setStatus("");
+  document.getElementById("whiteTimer").classList.remove("low");
+  document.getElementById("blackTimer").classList.remove("low");
+  updateHistory();updateTimers();render();
+}
+
+init();render();
+</script>
+</body>
+</html>
